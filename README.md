@@ -1,6 +1,6 @@
 # Wi-Fi Cafe
 
-An interactive, zero-app queue management system that broadcasts order progress directly to guests' smartphones via dynamic Wi-Fi SSIDs, controlled via a private Telegram bot on an ESP32.
+An interactive, zero-app queue management system that broadcasts order progress and short announcements directly to guests' smartphones via dynamic Wi-Fi SSIDs, controlled via a private Telegram bot on an ESP32.
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22865565.svg)](https://doi.org/10.5281/zenodo.22865565)
 
@@ -18,40 +18,50 @@ cd wifi-cafe
 cp config.example.h src/config.h
 ```
 
-Fill in your Wi-Fi and Telegram credentials in `src/config.h`, then flash the board as shown in the [guide](https://docs.platformio.org/en/latest/core/quickstart.html#process-project).
+Fill in your Wi-Fi and Telegram credentials in `src/config.h`, then flash the board as shown in the [PlatformIO guide](https://docs.platformio.org/en/latest/core/quickstart.html#process-project).
 
-Power the ESP32 from any USB source. The onboard status LED will turn off and the bot will send a ready message to Telegram as soon as it establishes an Internet connection.
+Power the ESP32 from any USB source. The onboard status LED will turn off and the bot will send a ready menu to Telegram as soon as it establishes an Internet connection.
 
 ## Features
 
 * **Zero-Install Client Interface:** Guests check their order status directly from their phone's native Wi-Fi settings menu (e.g., `Alex: 40%`) with no apps, logins, or QR code scans.
-* **Chefs' Telegram Controller:** Manage queue items using interactive inline buttons (`[ ⬅️ ]`, `[ ➡️ ]`, `[ 🗑 DELETE ]`) with automated chat cleanup (FSM).
-* **Fast Order Creation:** Supports instant order injection via `/new <Name>` or guided creation via `/new`.
-* **Universal 2.4 GHz Connectivity:** Connects to any standard Wi-Fi network with Internet access — home/cafe routers, dedicated access points, or mobile hotspots.
+* **Custom Announcements (`/ad`):** Broadcast arbitrary UTF-8 text (up to 32 bytes) directly as a Wi-Fi SSID without progress percentages.
+* **Fast Telegram Controller (`FastBot2`):** Powered by async `Poll::Long`, persistent Keep-Alive HTTPS, single-request card edits, and styled colored inline buttons (`KeyStyle::Success` / `Primary` / `Danger`).
+* **Multilingual Bot Experience:** Automatic localization for commands, bot description, short description, and `/help` in **Russian (default)**, **Belarusian (`be`)**, and **English (`en`)**.
+* **NVS Flash Persistence (`Preferences`):** Active orders and announcements are automatically saved as a versioned binary snapshot in non-volatile memory and restored immediately on reboot.
+* **Interactive Memory Manager (`/manage`):** Paginated panel (10 items per page) to inspect and remove individual saved entries or wipe everything in one tap.
+* **Rich Status Table (`/list`):** Uses Telegram Bot API `sendRichMessage` compact bordered/striped tables with automatic HTML fallback on unsupported clients.
+* **Up to 40 Simultaneous Broadcasts:** Adaptive TX pacing (`3 ms` for ≤10, `2 ms` for ≤25, `1 ms` for 26–40) balances high capacity with fast scan catch rate.
 * **Fully Portable:** Can be powered by an ordinary USB powerbank for outdoor deployment.
+
+## Bot Commands
+
+| Command | Description |
+| :--- | :--- |
+| `/start` | Open the main control menu (`➕ Новый заказ`, `📢 Создать объявление`) |
+| `/new [Name]` | Create an order card (up to 26 UTF-8 bytes, reserves `: 100%`) |
+| `/ad [Text]` | Broadcast raw announcement text without `%` (up to 32 UTF-8 bytes) |
+| `/manage` | Open paginated NVS memory manager (10 items/page) |
+| `/list` | Show active broadcasts table (`#`, `Wi-Fi SSID`, bytes, channel, free heap) |
+| `/clear` | Remove all active orders and announcements and clean up their cards |
+| `/help` | Show localized command guide (`ru` / `be` / `en`) |
 
 ## OS Compatibility (Important)
 
-* **Android:** Works perfectly. Android uses Passive Scanning, immediately displaying dynamically generated 802.11 Beacon frames in the native Wi-Fi menu.
-* **iOS / Apple Devices:** Currently unsupported. iOS enforces strict Active Scanning. It drops all Wi-Fi networks that do not reply to `Probe Request` packets with a valid `Probe Response`. Since this firmware only performs one-way Beacon frame injection without a full AP state machine, iOS devices will silently ignore the orders.
+* **Android:** Works reliably using passive scanning and displays dozens of dynamic SSIDs simultaneously.
+* **iOS / Apple Devices:** The firmware uses a standards-compliant 802.11 open Beacon layout (live microsecond `TSF` timestamp via `esp_timer_get_time()`, complete 802.11b/g `Supported Rates` + `Extended Supported Rates` IE `0x32`, `Capability = 0x0001`, dedicated per-BSSID sequence counters, `WIFI_PS_NONE`, and non-blocking FreeRTOS TX pacing). Note that iOS uses short active-scan dwell windows (~20–40 ms per channel) and strongly prefers 2.4 GHz channels **1, 6, or 11**; keeping active broadcasts low improves catch rate when not using `Probe Response` handling.
 
 ## How to Run It Locally
 
 ### Prerequisites
 
 * VS Code with the [PlatformIO IDE extension](https://platformio.org/).
-* ESP32 Development Board (e.g., ESP32 Dev Module / NodeMCU-32S).
+* ESP32 Development Board (e.g., `esp32doit-devkit-v1` / NodeMCU-32S).
 * Any 2.4 GHz Wi-Fi network with Internet access (home router, cafe Wi-Fi, or smartphone hotspot).
 
 ### Configuration
 
-Copy the configuration template `config.example.h` to `src/config.h`:
-
-```bash
-cp config.example.h src/config.h
-```
-
-Open `src/config.h` and supply your network and Telegram credentials:
+Copy `config.example.h` to `src/config.h` and fill in your credentials:
 
 ```cpp
 #pragma once
@@ -72,36 +82,59 @@ constexpr uint8_t LED_BUILTIN = 2;
 
 1. Open the project folder in VS Code / PlatformIO.
 2. Connect your ESP32 board via USB.
-3. Build and flash the project following the [guide](https://docs.platformio.org/en/latest/core/quickstart.html#process-project).
-4. Ensure your 2.4 GHz Wi-Fi network is active.
-5. The onboard status LED will blink every 200 ms while negotiating the Wi-Fi connection and shut off once ready.
+3. Build and flash the project following the [PlatformIO guide](https://docs.platformio.org/en/latest/core/quickstart.html#process-project).
+4. Ensure your 2.4 GHz Wi-Fi network is active (channels 1, 6, or 11 recommended).
+5. The onboard status LED blinks every 200 ms while connecting and turns off once ready.
 
 ## How It Works
 
-The system operates across two isolated data paths on a single physical 2.4 GHz radio: an HTTPS control plane for administration and a raw 802.11 broadcast plane for status transmission.
+The system runs across two isolated paths on a single physical 2.4 GHz radio, decoupled across ESP32 cores via FreeRTOS:
 
 ### System Architecture
 
-![System Architecture Diagram](docs/architecture.svg)
+```mermaid
+flowchart TD
+    Admin["Admin (Telegram App)"] <-->|"Commands & Inline Buttons"| TG["Telegram Bot API (HTTPS)"]
+    TG <-->|"Keep-Alive Poll::Long"| GW["Wi-Fi Gateway / Hotspot (2.4 GHz)"]
+    GW <-->|"STA Interface"| Bot
 
-The diagram above illustrates the end-to-end communication flow:
+    subgraph ESP32["ESP32 (WIFI_AP_STA, 2.4 GHz)"]
+        subgraph Core1["Core 1 — Control Plane (loopTask)"]
+            Bot["FastBot2 (Poll::Long + RichMessage)"]
+            OM["OrderManager (POD Array[40] + Mutex + version)"]
+            NVS["NVS Flash (Preferences)"]
+            Bot <-->|"add / update / remove / clear"| OM
+            OM <-->|"Atomic save / restore"| NVS
+        end
 
-* **Control Path (Telegram → ESP32):** Admin interactions in the Telegram app travel over HTTPS to the Telegram API Server, which routes updates to the ESP32 operating in `STA` mode through an existing Wi-Fi gateway.
-* **Broadcast Path (ESP32 → Guests):** The ESP32's `SoftAP` mode generates raw 802.11 Beacon frames containing updated SSIDs. Android devices passively pick up these frames and display progress in real time, while iOS devices ignore them due to active probe requirements.
+        subgraph Core0["Core 0 — Broadcast Plane (WiFiBeaconTask)"]
+            Cache["CachedSlot[40] (Zero-Alloc UTF-8 Cache)"]
+            Builder["802.11 Beacon Builder (TSF + Rates + ExtRates 0x32)"]
+            TX["SoftAP TX (esp_wifi_80211_tx, Adaptive Pacing)"]
+            Cache --> Builder --> TX
+        end
 
-### Dual-Interface Network Operation (AP + STA)
-The ESP32 operates in `WIFI_AP_STA` mode. It connects as a Station (STA) to an existing Wi-Fi network or mobile hotspot to handle HTTPS long-polling to the Telegram Bot API. Concurrently, a hidden SoftAP interface is initialized on the exact same radio channel to obtain an active transmit handle (`WIFI_IF_AP`).
+        OM -.->|"copySnapshot() on version change"| Cache
+    end
 
-### Raw 802.11 Beacon Injection
-Standard Wi-Fi SDKs only support hosting a single SSID. To overcome this limitation, the firmware uses the low-level ESP-IDF `<esp_wifi.h>` API (`esp_wifi_80211_tx`) to craft and broadcast raw 802.11 management beacon frames every 100 ms for each active order. The payload contains dynamically formatted SSID tags (`Name: XX%`), supported rate definitions, and dynamic DS parameter sets matching the active channel.
+    TX -->|"Raw 802.11 Beacon Frames"| Guests["Guest Smartphones (Android & iOS Wi-Fi List)"]
+```
 
-### Memory & Execution Budget
-The active order list is stored in RAM using `std::vector<Order>`. Progress values use `uint8_t` (0–100%) to conserve SRAM, and strings are constrained to the standard 32-byte 802.11 SSID length limit with automated suffix byte reservation (`: 100%`).
+* **Control Path (Core 1 — `loopTask`):** `FastBot2` manages HTTPS `Poll::Long` updates, inline button callbacks, input validation, and atomic NVS Flash persistence (`Preferences`).
+* **Broadcast Path (Core 0 — `WiFiBeaconTask`):** A dedicated FreeRTOS task transmits raw 802.11 Beacon frames via `esp_wifi_80211_tx` with adaptive pacing and `ESP_ERR_NO_MEM` backoff, never blocked by Telegram HTTPS traffic.
+
+### Zero-Allocation Memory & Persistence Design
+
+* Active entries (`MAX_ORDERS = 40`) live in a fixed-size POD array (`char name[33]`) protected by a FreeRTOS mutex — eliminating dynamic heap churn (`std::vector`, `std::map`, `String`) in the radio TX loop.
+* A monotonic `version` counter lets `WiFiBeaconTask` rebuild its local `CachedSlot` table (with pre-truncated UTF-8 SSIDs and per-order sequence numbers) only when entries actually change.
+* Every state change is persisted as a single versioned binary blob (`PersistedState`) in NVS Flash outside the mutex lock, so the radio task is never stalled by flash writes.
+* Virtual BSSIDs and initial sequence numbers are seeded by the ESP32 hardware TRNG (`esp_random()`).
 
 ## Credits
 
-* **[FastBot](https://github.com/GyverLibs/FastBot)** by AlexGyver — An exceptionally lightweight, non-blocking Telegram Bot library for ESP32/ESP8266. Its zero-overhead polling and built-in inline keyboard/callback routing made building responsive UI cards on embedded hardware seamless.
-* **Espressif Systems** — For providing raw 802.11 packet transmission capabilities within the ESP-IDF networking stack.
+* **[FastBot2](https://github.com/GyverLibs/FastBot2)** by AlexGyver — Fast, memory-efficient Telegram Bot library for ESP32/ESP8266 with async `Poll::Long`, `GSON`, `GyverHTTP`, and styled inline keyboards.
+* **[ESP32 Marauder](https://github.com/justcallmekoko/ESP32Marauder)** — Reference for modern 802.11 open Beacon frame formatting and TX queue pacing.
+* **Espressif Systems** — For `esp_wifi_80211_tx`, FreeRTOS, and NVS `Preferences` APIs in ESP-IDF / Arduino-ESP32.
 
 [Read Project Story](https://github.com/egraich/WiFi-cafe/blob/main/docs/ProjectStory.md)
 

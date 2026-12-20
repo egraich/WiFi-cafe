@@ -1,82 +1,276 @@
 #include "WiFiBeacon.h"
-#include <esp_wifi.h>
+
+#include <Arduino.h>
 #include <WiFi.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
+#include <stdio.h>
+#include <string.h>
+
 #include "OrderManager.h"
 
-static const uint8_t beacon_header[] = {
-    0x80, 0x00,                         
-    0x00, 0x00,                         
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 
-    0x00, 0x00,                         
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 
-    0x64, 0x00,                         
-    0x01, 0x04                          
+namespace {
+
+constexpr size_t kMaxSsidLen = 32;
+constexpr size_t kMaxBeaconFrameLen = 96;
+constexpr size_t kFixedHeaderLen = 36;
+constexpr uint16_t kBeaconIntervalTu = 100;
+constexpr uint16_t kCapEssOpen = 0x0001;
+constexpr uint8_t kMaxTxAttempts = 3;
+constexpr uint32_t kNoMemBackoffMs = 4;
+constexpr uint32_t kBeaconCycleTargetMs = 20;
+constexpr uint32_t kIdleDelayMs = 50;
+constexpr int8_t kMaxTxPowerQuarterDbm = 82;
+constexpr uint16_t kHiddenApBeaconIntervalMs = 1000;
+constexpr uint32_t kBeaconTaskStackBytes = 4096;
+constexpr UBaseType_t kBeaconTaskPriority = 2;
+constexpr BaseType_t kBeaconTaskCore = 0;
+
+constexpr uint8_t kBroadcastAddress[6] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 };
 
-static uint16_t seq_num = 0;
+constexpr uint8_t kRates24Ghz[] = {
+    0x01, 0x08,
+    0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24
+};
 
-/** Initializes beacon subsystem. */
+constexpr uint8_t kExtendedRates24Ghz[] = {
+    0x32, 0x04,
+    0x30, 0x48, 0x60, 0x6C
+};
+
+struct CachedSlot {
+    int id = 0;
+    uint8_t mac[6] = {};
+    char ssid[kMaxSsidLen + 1] = {};
+    uint8_t ssidLen = 0;
+    uint16_t seqNum = 0;
+};
+
+TaskHandle_t beaconTaskHandle = nullptr;
+uint8_t txFrame[kMaxBeaconFrameLen];
+Order beaconSnapshot[OrderManager::MAX_ORDERS];
+CachedSlot cachedSlots[OrderManager::MAX_ORDERS];
+CachedSlot nextCachedSlots[OrderManager::MAX_ORDERS];
+
+void writeLE16(uint8_t* dst, uint16_t val) {
+    dst[0] = static_cast<uint8_t>(val & 0xFF);
+    dst[1] = static_cast<uint8_t>(val >> 8);
+}
+
+void writeLE64(uint8_t* dst, uint64_t val) {
+    for (size_t i = 0; i < 8; ++i) {
+        dst[i] = static_cast<uint8_t>((val >> (i * 8)) & 0xFF);
+    }
+}
+
+bool appendBytes(uint8_t* frame, size_t capacity, size_t& offset, const uint8_t* data, size_t len) {
+    if (offset + len > capacity) return false;
+    memcpy(frame + offset, data, len);
+    offset += len;
+    return true;
+}
+
+size_t truncateUtf8Bytes(const char* src, size_t maxBytes, char* dst) {
+    size_t len = strnlen(src, maxBytes + 1);
+    if (len > maxBytes) {
+        size_t cut = maxBytes;
+        while (cut > 0 && (static_cast<uint8_t>(src[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        len = cut;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return len;
+}
+
+size_t buildBeaconFrame(
+    uint8_t* frame,
+    size_t capacity,
+    const uint8_t bssid[6],
+    const char* ssid,
+    uint8_t ssidLen,
+    uint8_t channel,
+    uint16_t seqNum,
+    uint64_t timestampUs
+) {
+    if (capacity < kFixedHeaderLen || ssidLen > kMaxSsidLen || channel == 0) {
+        return 0;
+    }
+
+    memset(frame, 0, capacity);
+    frame[0] = 0x80;
+    memcpy(frame + 4, kBroadcastAddress, 6);
+    memcpy(frame + 10, bssid, 6);
+    memcpy(frame + 16, bssid, 6);
+    writeLE16(frame + 22, static_cast<uint16_t>((seqNum & 0x0FFF) << 4));
+    writeLE64(frame + 24, timestampUs);
+    writeLE16(frame + 32, kBeaconIntervalTu);
+    writeLE16(frame + 34, kCapEssOpen);
+
+    size_t offset = kFixedHeaderLen;
+    const uint8_t ssidHeader[2] = {0x00, ssidLen};
+    const uint8_t dsParam[3] = {0x03, 0x01, channel};
+
+    if (!appendBytes(frame, capacity, offset, ssidHeader, sizeof(ssidHeader)) ||
+        !appendBytes(frame, capacity, offset, reinterpret_cast<const uint8_t*>(ssid), ssidLen) ||
+        !appendBytes(frame, capacity, offset, kRates24Ghz, sizeof(kRates24Ghz)) ||
+        !appendBytes(frame, capacity, offset, dsParam, sizeof(dsParam)) ||
+        !appendBytes(frame, capacity, offset, kExtendedRates24Ghz, sizeof(kExtendedRates24Ghz))) {
+        return 0;
+    }
+
+    return offset;
+}
+
+uint16_t findOrInitSeq(const CachedSlot* prevSlots, size_t prevCount, int id) {
+    for (size_t i = 0; i < prevCount; ++i) {
+        if (prevSlots[i].id == id) {
+            return prevSlots[i].seqNum;
+        }
+    }
+    return static_cast<uint16_t>(esp_random() & 0x0FFF);
+}
+
+size_t rebuildSlotsCache(
+    const Order* snapshot,
+    size_t snapCount,
+    const CachedSlot* prevSlots,
+    size_t prevCount,
+    CachedSlot* outSlots
+) {
+    for (size_t i = 0; i < snapCount; ++i) {
+        const Order& order = snapshot[i];
+        CachedSlot& slot = outSlots[i];
+        slot.id = order.id;
+        memcpy(slot.mac, order.mac, 6);
+        slot.seqNum = findOrInitSeq(prevSlots, prevCount, order.id);
+
+        if (order.isAnnouncement) {
+            slot.ssidLen = static_cast<uint8_t>(truncateUtf8Bytes(order.name, kMaxSsidLen, slot.ssid));
+        } else {
+            char suffix[8];
+            int suffixLenInt = snprintf(suffix, sizeof(suffix), ": %u%%", static_cast<unsigned>(order.progress));
+            size_t suffixLen = (suffixLenInt > 0) ? static_cast<size_t>(suffixLenInt) : 0;
+            size_t maxNameBytes = (kMaxSsidLen > suffixLen) ? (kMaxSsidLen - suffixLen) : 0;
+            size_t nameLen = truncateUtf8Bytes(order.name, maxNameBytes, slot.ssid);
+            memcpy(slot.ssid + nameLen, suffix, suffixLen);
+            slot.ssid[nameLen + suffixLen] = '\0';
+            slot.ssidLen = static_cast<uint8_t>(nameLen + suffixLen);
+        }
+    }
+    return snapCount;
+}
+
+uint32_t getAdaptivePacingMs(size_t slotCount) {
+    if (slotCount <= 10) return 3;
+    if (slotCount <= 25) return 2;
+    return 1;
+}
+
+void beaconTask(void*) {
+    size_t slotCount = 0;
+    uint32_t cachedVersion = 0;
+
+    for (;;) {
+        const uint32_t cycleStart = millis();
+
+        if (orderManager.getVersion() != cachedVersion) {
+            uint32_t newVersion = 0;
+            size_t snapCount = orderManager.copySnapshot(beaconSnapshot, OrderManager::MAX_ORDERS, &newVersion);
+            size_t newSlotCount = rebuildSlotsCache(beaconSnapshot, snapCount, cachedSlots, slotCount, nextCachedSlots);
+            if (newSlotCount > 0) {
+                memcpy(cachedSlots, nextCachedSlots, newSlotCount * sizeof(CachedSlot));
+            }
+            slotCount = newSlotCount;
+            cachedVersion = newVersion;
+        }
+
+        if (slotCount == 0) {
+            vTaskDelay(pdMS_TO_TICKS(kIdleDelayMs));
+            continue;
+        }
+
+        uint8_t primaryChan = 1;
+        wifi_second_chan_t secondChan = WIFI_SECOND_CHAN_NONE;
+        esp_wifi_get_channel(&primaryChan, &secondChan);
+        if (primaryChan == 0) primaryChan = 1;
+
+        const uint32_t pacingMs = getAdaptivePacingMs(slotCount);
+
+        for (size_t i = 0; i < slotCount; ++i) {
+            CachedSlot& slot = cachedSlots[i];
+            const uint64_t timestampUs = static_cast<uint64_t>(esp_timer_get_time());
+            const size_t frameLen = buildBeaconFrame(
+                txFrame,
+                sizeof(txFrame),
+                slot.mac,
+                slot.ssid,
+                slot.ssidLen,
+                primaryChan,
+                slot.seqNum,
+                timestampUs
+            );
+            if (frameLen == 0) continue;
+
+            esp_err_t result = ESP_ERR_NO_MEM;
+            for (uint8_t attempt = 0; attempt < kMaxTxAttempts; ++attempt) {
+                result = esp_wifi_80211_tx(WIFI_IF_AP, txFrame, frameLen, false);
+                if (result == ESP_ERR_NO_MEM) {
+                    vTaskDelay(pdMS_TO_TICKS(kNoMemBackoffMs));
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(pacingMs));
+                    break;
+                }
+            }
+
+            if (result == ESP_OK) {
+                slot.seqNum = static_cast<uint16_t>((slot.seqNum + 1) & 0x0FFF);
+            }
+        }
+
+        const uint32_t elapsed = millis() - cycleStart;
+        if (elapsed < kBeaconCycleTargetMs) {
+            vTaskDelay(pdMS_TO_TICKS(kBeaconCycleTargetMs - elapsed));
+        }
+    }
+}
+
+}
+
+void syncWiFiBeaconRadio() {
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_max_tx_power(kMaxTxPowerQuarterDbm);
+
+    wifi_config_t apCfg = {};
+    if (esp_wifi_get_config(WIFI_IF_AP, &apCfg) == ESP_OK) {
+        if (apCfg.ap.beacon_interval != kHiddenApBeaconIntervalMs || apCfg.ap.ssid_hidden != 1) {
+            apCfg.ap.ssid_hidden = 1;
+            apCfg.ap.beacon_interval = kHiddenApBeaconIntervalMs;
+            esp_wifi_set_config(WIFI_IF_AP, &apCfg);
+        }
+    }
+}
+
 void setupWiFiBeacons() {
     uint8_t currentChan = WiFi.channel();
     if (currentChan == 0) currentChan = 1;
-    WiFi.softAP("HiddenCafe", "12345678", currentChan, 1); 
-}
+    WiFi.softAP("HiddenCafe", "12345678", currentChan, 1);
 
-/** Crafts and transmits raw 802.11 beacon packets for all active orders. */
-void spamBeacons() {
-    static unsigned long lastSpam = 0;
-    if (millis() - lastSpam < 100) return;
-    lastSpam = millis();
+    syncWiFiBeaconRadio();
 
-    std::vector<Order>& orders = orderManager.getAllOrders();
-    if (orders.empty()) return;
-
-    uint8_t primaryChan = 1;
-    wifi_second_chan_t secondChan;
-    esp_wifi_get_channel(&primaryChan, &secondChan);
-
-    for (Order& order : orders) {
-        String suffix = ": " + String(order.progress) + "%";
-        String safeName = order.name;
-        safeName.trim();
-        
-        int maxNameLen = 32 - suffix.length();
-        if (safeName.length() > maxNameLen) {
-            safeName = safeName.substring(0, maxNameLen);
-        }
-
-        String ssid = safeName + suffix;
-        int ssid_len = ssid.length();
-
-        int packet_size = 36 + 2 + ssid_len + 13;
-        uint8_t packet[packet_size];
-
-        memcpy(packet, beacon_header, 36);
-        memcpy(&packet[10], order.mac, 6);
-        memcpy(&packet[16], order.mac, 6);
-
-        packet[22] = (seq_num & 0x0F) << 4;
-        packet[23] = (seq_num & 0xFF0) >> 4;
-
-        packet[36] = 0x00;
-        packet[37] = static_cast<uint8_t>(ssid_len);
-        memcpy(&packet[38], ssid.c_str(), ssid_len);
-
-        int tail_idx = 38 + ssid_len;
-        packet[tail_idx++] = 0x01;
-        packet[tail_idx++] = 0x08;
-        packet[tail_idx++] = 0x82; packet[tail_idx++] = 0x84; 
-        packet[tail_idx++] = 0x8b; packet[tail_idx++] = 0x96; 
-        packet[tail_idx++] = 0x24; packet[tail_idx++] = 0x30; 
-        packet[tail_idx++] = 0x48; packet[tail_idx++] = 0x6c; 
-
-        packet[tail_idx++] = 0x03;
-        packet[tail_idx++] = 0x01;
-        packet[tail_idx++] = primaryChan;
-
-        esp_wifi_80211_tx(WIFI_IF_AP, packet, packet_size, false);
-        seq_num++;
+    if (beaconTaskHandle == nullptr) {
+        xTaskCreatePinnedToCore(
+            beaconTask,
+            "WiFiBeaconTask",
+            kBeaconTaskStackBytes,
+            nullptr,
+            kBeaconTaskPriority,
+            &beaconTaskHandle,
+            kBeaconTaskCore
+        );
     }
 }
