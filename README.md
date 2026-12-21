@@ -32,6 +32,7 @@ Power the ESP32 from any USB source. The onboard status LED will turn off and th
 * **Interactive Memory Manager (`/manage`):** Paginated panel (10 items per page) to inspect and remove individual saved entries or wipe everything in one tap.
 * **Rich Status Table (`/list`):** Uses Telegram Bot API `sendRichMessage` compact bordered/striped tables with automatic HTML fallback on unsupported clients.
 * **Up to 40 Simultaneous Broadcasts:** Adaptive TX pacing (`3 ms` for ≤10, `2 ms` for ≤25, `1 ms` for 26–40) balances high capacity with fast scan catch rate.
+* **Telegram OTA & Diagnostics:** Flash `.bin` firmware updates remotely by sending a file to the admin chat; hidden `/debug` command reports radio state, TX counters, heap/stack watermarks, and the last transmitted 802.11 frame hex dump.
 * **Fully Portable:** Can be powered by an ordinary USB powerbank for outdoor deployment.
 
 ## Bot Commands
@@ -49,7 +50,7 @@ Power the ESP32 from any USB source. The onboard status LED will turn off and th
 ## OS Compatibility (Important)
 
 * **Android:** Works reliably using passive scanning and displays dozens of dynamic SSIDs simultaneously.
-* **iOS / Apple Devices:** The firmware uses a standards-compliant 802.11 open Beacon layout (live microsecond `TSF` timestamp via `esp_timer_get_time()`, complete 802.11b/g `Supported Rates` + `Extended Supported Rates` IE `0x32`, `Capability = 0x0001`, dedicated per-BSSID sequence counters, `WIFI_PS_NONE`, and non-blocking FreeRTOS TX pacing). Note that iOS uses short active-scan dwell windows (~20–40 ms per channel) and strongly prefers 2.4 GHz channels **1, 6, or 11**; keeping active broadcasts low improves catch rate when not using `Probe Response` handling.
+* **iOS / Apple Devices:** **Supported out of the box** (verified across 5 different iPhones without `Probe Response` handling). Compatibility is achieved via standards-compliant 802.11 open Beacon frames (live microsecond `TSF` timestamp via `esp_timer_get_time()`, complete 802.11b/g `Supported Rates` + `Extended Supported Rates` IE `0x32`, `Capability = 0x0001`, per-BSSID sequence counters, `WIFI_PS_NONE`) combined with non-blocking Core 0 FreeRTOS transmission (channels **1, 6, or 11** recommended).
 
 ## How to Run It Locally
 

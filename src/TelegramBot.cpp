@@ -1,11 +1,12 @@
 #include "TelegramBot.h"
 
-#define FB_NO_FILE
 #include <FastBot2.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <string.h>
 
 #include "OrderManager.h"
+#include "WiFiBeacon.h"
 #include "config.h"
 
 namespace {
@@ -708,16 +709,82 @@ void handleCallbackQuery(fb::Update& u) {
     }
 }
 
+void sendDebugReport(const fb::ID& chatID) {
+    BeaconDebugStats st = getBeaconDebugStats();
+    int8_t txPower = 0;
+    esp_wifi_get_max_tx_power(&txPower);
+    wifi_ps_type_t psMode = WIFI_PS_NONE;
+    esp_wifi_get_ps(&psMode);
+
+    String out = "<b>🛠 Debug Report</b>\n";
+    out += "Build: <code>" __DATE__ " " __TIME__ "</code>\n";
+    out += "Wi-Fi: <code>ch=" + String(WiFi.channel()) +
+           " rssi=" + String(WiFi.RSSI()) +
+           "dBm ip=" + WiFi.localIP().toString() + "</code>\n";
+    out += "Radio: <code>txPwr=" + String(txPower) +
+           " ps=" + String(static_cast<int>(psMode)) + "</code>\n";
+    out += "Slots: <code>" + String(st.activeSlots) + "/" + String(OrderManager::MAX_ORDERS) +
+           "</code> | Cycle: <code>" + String(st.lastCycleMs) + "ms</code> | Pace: <code>" +
+           String(st.lastPacingMs) + "ms</code>\n";
+    out += "TX: <code>ok=" + String(st.txOk) +
+           " nomem=" + String(st.txNoMem) +
+           " err=" + String(st.txOtherErr) +
+           " last=" + String(st.lastErr) + "</code>\n";
+    out += "Heap: <code>free=" + String(ESP.getFreeHeap() / 1024) +
+           "K min=" + String(ESP.getMinFreeHeap() / 1024) +
+           "K maxBlk=" + String(ESP.getMaxAllocHeap() / 1024) + "K</code>\n";
+    out += "BeaconStackFree: <code>" + String(st.taskStackFreeBytes) + " B</code>\n";
+
+    if (st.lastFrameLen > 0) {
+        out += "LastFrame (<code>" + String(st.lastFrameLen) + " B</code>):\n<code>";
+        char hexBuf[4];
+        for (uint16_t i = 0; i < st.lastFrameLen; ++i) {
+            snprintf(hexBuf, sizeof(hexBuf), "%02X", st.lastFrame[i]);
+            out += hexBuf;
+            if (i + 1 < st.lastFrameLen) {
+                out += ((i + 1) % 16 == 0) ? "\n" : " ";
+            }
+        }
+        out += "</code>";
+    } else {
+        out += "LastFrame: <code>none</code>";
+    }
+
+    fb::Message msg(out, chatID);
+    msg.mode = fb::Message::Mode::HTML;
+    bot.sendMessage(msg, false);
+}
+
 void handleTextMessage(fb::Update& u) {
     Text chatIdText = u.message().chat().id();
     if (chatIdText != ADMIN_ID) return;
 
     fb::ID chatID = chatIdText;
     uint32_t messageID = u.message().id();
+
+    if (u.message().hasDocument()) {
+        Text docName = u.message().document().name();
+        if (docName.endsWith(".bin")) {
+            pauseWiFiBeacons();
+            bot.sendMessage(
+                fb::Message("⏳ OTA: скачиваю и прошиваю " + docName.toString() + "...", chatID),
+                true
+            );
+            bot.updateFlash(u.message().document(), chatIdText);
+        }
+        return;
+    }
+
     String msgText = u.message().text().toString();
     msgText.trim();
 
     String arg;
+    if (extractCommandArg(msgText, "/debug", arg)) {
+        bot.deleteMessage(chatID, messageID, false);
+        sendDebugReport(chatID);
+        return;
+    }
+
     if (extractCommandArg(msgText, "/start", arg)) {
         bot.deleteMessage(chatID, messageID, false);
         sendMainMenu(

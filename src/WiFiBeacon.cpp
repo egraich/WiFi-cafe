@@ -5,6 +5,8 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -21,6 +23,7 @@ constexpr uint8_t kMaxTxAttempts = 3;
 constexpr uint32_t kNoMemBackoffMs = 4;
 constexpr uint32_t kBeaconCycleTargetMs = 20;
 constexpr uint32_t kIdleDelayMs = 50;
+constexpr uint32_t kPausedDelayMs = 100;
 constexpr int8_t kMaxTxPowerQuarterDbm = 82;
 constexpr uint16_t kHiddenApBeaconIntervalMs = 1000;
 constexpr uint32_t kBeaconTaskStackBytes = 4096;
@@ -50,10 +53,20 @@ struct CachedSlot {
 };
 
 TaskHandle_t beaconTaskHandle = nullptr;
+SemaphoreHandle_t statsMutex = nullptr;
+BeaconDebugStats debugStats;
+volatile bool beaconPaused = false;
+
 uint8_t txFrame[kMaxBeaconFrameLen];
 Order beaconSnapshot[OrderManager::MAX_ORDERS];
 CachedSlot cachedSlots[OrderManager::MAX_ORDERS];
 CachedSlot nextCachedSlots[OrderManager::MAX_ORDERS];
+
+void ensureStatsMutex() {
+    if (statsMutex == nullptr) {
+        statsMutex = xSemaphoreCreateMutex();
+    }
+}
 
 void writeLE16(uint8_t* dst, uint16_t val) {
     dst[0] = static_cast<uint8_t>(val & 0xFF);
@@ -176,6 +189,11 @@ void beaconTask(void*) {
     uint32_t cachedVersion = 0;
 
     for (;;) {
+        if (beaconPaused) {
+            vTaskDelay(pdMS_TO_TICKS(kPausedDelayMs));
+            continue;
+        }
+
         const uint32_t cycleStart = millis();
 
         if (orderManager.getVersion() != cachedVersion) {
@@ -190,6 +208,10 @@ void beaconTask(void*) {
         }
 
         if (slotCount == 0) {
+            if (statsMutex != nullptr && xSemaphoreTake(statsMutex, 0) == pdTRUE) {
+                debugStats.activeSlots = 0;
+                xSemaphoreGive(statsMutex);
+            }
             vTaskDelay(pdMS_TO_TICKS(kIdleDelayMs));
             continue;
         }
@@ -202,6 +224,8 @@ void beaconTask(void*) {
         const uint32_t pacingMs = getAdaptivePacingMs(slotCount);
 
         for (size_t i = 0; i < slotCount; ++i) {
+            if (beaconPaused) break;
+
             CachedSlot& slot = cachedSlots[i];
             const uint64_t timestampUs = static_cast<uint64_t>(esp_timer_get_time());
             const size_t frameLen = buildBeaconFrame(
@@ -217,14 +241,31 @@ void beaconTask(void*) {
             if (frameLen == 0) continue;
 
             esp_err_t result = ESP_ERR_NO_MEM;
+            uint32_t localNoMem = 0;
             for (uint8_t attempt = 0; attempt < kMaxTxAttempts; ++attempt) {
                 result = esp_wifi_80211_tx(WIFI_IF_AP, txFrame, frameLen, false);
                 if (result == ESP_ERR_NO_MEM) {
+                    ++localNoMem;
                     vTaskDelay(pdMS_TO_TICKS(kNoMemBackoffMs));
                 } else {
                     vTaskDelay(pdMS_TO_TICKS(pacingMs));
                     break;
                 }
+            }
+
+            if (statsMutex != nullptr && xSemaphoreTake(statsMutex, 0) == pdTRUE) {
+                debugStats.txNoMem += localNoMem;
+                if (result == ESP_OK) {
+                    ++debugStats.txOk;
+                } else if (result != ESP_ERR_NO_MEM) {
+                    ++debugStats.txOtherErr;
+                }
+                debugStats.lastErr = static_cast<int32_t>(result);
+                if (i == 0) {
+                    debugStats.lastFrameLen = static_cast<uint16_t>(frameLen);
+                    memcpy(debugStats.lastFrame, txFrame, frameLen);
+                }
+                xSemaphoreGive(statsMutex);
             }
 
             if (result == ESP_OK) {
@@ -233,6 +274,13 @@ void beaconTask(void*) {
         }
 
         const uint32_t elapsed = millis() - cycleStart;
+        if (statsMutex != nullptr && xSemaphoreTake(statsMutex, 0) == pdTRUE) {
+            debugStats.lastCycleMs = elapsed;
+            debugStats.lastPacingMs = pacingMs;
+            debugStats.activeSlots = static_cast<uint8_t>(slotCount);
+            xSemaphoreGive(statsMutex);
+        }
+
         if (elapsed < kBeaconCycleTargetMs) {
             vTaskDelay(pdMS_TO_TICKS(kBeaconCycleTargetMs - elapsed));
         }
@@ -255,7 +303,27 @@ void syncWiFiBeaconRadio() {
     }
 }
 
+void pauseWiFiBeacons() {
+    beaconPaused = true;
+}
+
+BeaconDebugStats getBeaconDebugStats() {
+    ensureStatsMutex();
+    BeaconDebugStats copy;
+    if (xSemaphoreTake(statsMutex, portMAX_DELAY) == pdTRUE) {
+        copy = debugStats;
+        xSemaphoreGive(statsMutex);
+    }
+    if (beaconTaskHandle != nullptr) {
+        copy.taskStackFreeBytes = static_cast<uint32_t>(
+            uxTaskGetStackHighWaterMark(beaconTaskHandle) * sizeof(StackType_t)
+        );
+    }
+    return copy;
+}
+
 void setupWiFiBeacons() {
+    ensureStatsMutex();
     uint8_t currentChan = WiFi.channel();
     if (currentChan == 0) currentChan = 1;
     WiFi.softAP("HiddenCafe", "12345678", currentChan, 1);
