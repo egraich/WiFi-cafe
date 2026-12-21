@@ -3,6 +3,7 @@
 An interactive, zero-app queue management system that broadcasts order progress and short announcements directly to guests' smartphones via dynamic Wi-Fi SSIDs, controlled via a private Telegram bot on an ESP32.
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22865565.svg)](https://doi.org/10.5281/zenodo.22865565)
+[![Build](https://github.com/egraich/WiFi-cafe/actions/workflows/build.yml/badge.svg)](https://github.com/egraich/WiFi-cafe/actions/workflows/build.yml)
 
 <img width="358" height="153" alt="image" src="https://github.com/user-attachments/assets/748f7739-d181-4a86-982e-602e737456e3" />
 
@@ -32,7 +33,6 @@ Power the ESP32 from any USB source. The onboard status LED will turn off and th
 * **Interactive Memory Manager (`/manage`):** Paginated panel (10 items per page) to inspect and remove individual saved entries or wipe everything in one tap.
 * **Rich Status Table (`/list`):** Uses Telegram Bot API `sendRichMessage` compact bordered/striped tables with automatic HTML fallback on unsupported clients.
 * **Up to 40 Simultaneous Broadcasts:** Adaptive TX pacing (`3 ms` for ≤10, `2 ms` for ≤25, `1 ms` for 26–40) balances high capacity with fast scan catch rate.
-* **Telegram OTA & Diagnostics:** Flash `.bin` firmware updates remotely by sending a file to the admin chat; hidden `/debug` command reports radio state, TX counters, heap/stack watermarks, and the last transmitted 802.11 frame hex dump.
 * **Fully Portable:** Can be powered by an ordinary USB powerbank for outdoor deployment.
 
 ## Bot Commands
@@ -83,7 +83,7 @@ constexpr uint8_t LED_BUILTIN = 2;
 
 1. Open the project folder in VS Code / PlatformIO.
 2. Connect your ESP32 board via USB.
-3. Build and flash the project following the [PlatformIO guide](https://docs.platformio.org/en/latest/core/quickstart.html#process-project).
+3. Build and flash the project following the [PlatformIO guide](https://docs.platformio.org/en/latest/core/quickstart.html#process-project). The default `release` environment builds without debug overhead; use `pio run -e debug` to enable Serial logging, `/debug`, and Telegram `.bin` OTA updates.
 4. Ensure your 2.4 GHz Wi-Fi network is active (channels 1, 6, or 11 recommended).
 5. The onboard status LED blinks every 200 ms while connecting and turns off once ready.
 

@@ -6,7 +6,9 @@
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
+#ifdef WIFI_CAFE_DEBUG
 #include <freertos/semphr.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -23,7 +25,9 @@ constexpr uint8_t kMaxTxAttempts = 3;
 constexpr uint32_t kNoMemBackoffMs = 4;
 constexpr uint32_t kBeaconCycleTargetMs = 20;
 constexpr uint32_t kIdleDelayMs = 50;
+#ifdef WIFI_CAFE_DEBUG
 constexpr uint32_t kPausedDelayMs = 100;
+#endif
 constexpr int8_t kMaxTxPowerQuarterDbm = 82;
 constexpr uint16_t kHiddenApBeaconIntervalMs = 1000;
 constexpr uint32_t kBeaconTaskStackBytes = 4096;
@@ -53,20 +57,24 @@ struct CachedSlot {
 };
 
 TaskHandle_t beaconTaskHandle = nullptr;
+#ifdef WIFI_CAFE_DEBUG
 SemaphoreHandle_t statsMutex = nullptr;
 BeaconDebugStats debugStats;
 volatile bool beaconPaused = false;
+#endif
 
 uint8_t txFrame[kMaxBeaconFrameLen];
 Order beaconSnapshot[OrderManager::MAX_ORDERS];
 CachedSlot cachedSlots[OrderManager::MAX_ORDERS];
 CachedSlot nextCachedSlots[OrderManager::MAX_ORDERS];
 
+#ifdef WIFI_CAFE_DEBUG
 void ensureStatsMutex() {
     if (statsMutex == nullptr) {
         statsMutex = xSemaphoreCreateMutex();
     }
 }
+#endif
 
 void writeLE16(uint8_t* dst, uint16_t val) {
     dst[0] = static_cast<uint8_t>(val & 0xFF);
@@ -189,10 +197,12 @@ void beaconTask(void*) {
     uint32_t cachedVersion = 0;
 
     for (;;) {
+#ifdef WIFI_CAFE_DEBUG
         if (beaconPaused) {
             vTaskDelay(pdMS_TO_TICKS(kPausedDelayMs));
             continue;
         }
+#endif
 
         const uint32_t cycleStart = millis();
 
@@ -208,10 +218,12 @@ void beaconTask(void*) {
         }
 
         if (slotCount == 0) {
+#ifdef WIFI_CAFE_DEBUG
             if (statsMutex != nullptr && xSemaphoreTake(statsMutex, 0) == pdTRUE) {
                 debugStats.activeSlots = 0;
                 xSemaphoreGive(statsMutex);
             }
+#endif
             vTaskDelay(pdMS_TO_TICKS(kIdleDelayMs));
             continue;
         }
@@ -224,7 +236,9 @@ void beaconTask(void*) {
         const uint32_t pacingMs = getAdaptivePacingMs(slotCount);
 
         for (size_t i = 0; i < slotCount; ++i) {
+#ifdef WIFI_CAFE_DEBUG
             if (beaconPaused) break;
+#endif
 
             CachedSlot& slot = cachedSlots[i];
             const uint64_t timestampUs = static_cast<uint64_t>(esp_timer_get_time());
@@ -241,11 +255,15 @@ void beaconTask(void*) {
             if (frameLen == 0) continue;
 
             esp_err_t result = ESP_ERR_NO_MEM;
+#ifdef WIFI_CAFE_DEBUG
             uint32_t localNoMem = 0;
+#endif
             for (uint8_t attempt = 0; attempt < kMaxTxAttempts; ++attempt) {
                 result = esp_wifi_80211_tx(WIFI_IF_AP, txFrame, frameLen, false);
                 if (result == ESP_ERR_NO_MEM) {
+#ifdef WIFI_CAFE_DEBUG
                     ++localNoMem;
+#endif
                     vTaskDelay(pdMS_TO_TICKS(kNoMemBackoffMs));
                 } else {
                     vTaskDelay(pdMS_TO_TICKS(pacingMs));
@@ -253,6 +271,7 @@ void beaconTask(void*) {
                 }
             }
 
+#ifdef WIFI_CAFE_DEBUG
             if (statsMutex != nullptr && xSemaphoreTake(statsMutex, 0) == pdTRUE) {
                 debugStats.txNoMem += localNoMem;
                 if (result == ESP_OK) {
@@ -267,6 +286,7 @@ void beaconTask(void*) {
                 }
                 xSemaphoreGive(statsMutex);
             }
+#endif
 
             if (result == ESP_OK) {
                 slot.seqNum = static_cast<uint16_t>((slot.seqNum + 1) & 0x0FFF);
@@ -274,12 +294,14 @@ void beaconTask(void*) {
         }
 
         const uint32_t elapsed = millis() - cycleStart;
+#ifdef WIFI_CAFE_DEBUG
         if (statsMutex != nullptr && xSemaphoreTake(statsMutex, 0) == pdTRUE) {
             debugStats.lastCycleMs = elapsed;
             debugStats.lastPacingMs = pacingMs;
             debugStats.activeSlots = static_cast<uint8_t>(slotCount);
             xSemaphoreGive(statsMutex);
         }
+#endif
 
         if (elapsed < kBeaconCycleTargetMs) {
             vTaskDelay(pdMS_TO_TICKS(kBeaconCycleTargetMs - elapsed));
@@ -303,6 +325,7 @@ void syncWiFiBeaconRadio() {
     }
 }
 
+#ifdef WIFI_CAFE_DEBUG
 void pauseWiFiBeacons() {
     beaconPaused = true;
 }
@@ -321,9 +344,12 @@ BeaconDebugStats getBeaconDebugStats() {
     }
     return copy;
 }
+#endif
 
 void setupWiFiBeacons() {
+#ifdef WIFI_CAFE_DEBUG
     ensureStatsMutex();
+#endif
     uint8_t currentChan = WiFi.channel();
     if (currentChan == 0) currentChan = 1;
     WiFi.softAP("HiddenCafe", "12345678", currentChan, 1);

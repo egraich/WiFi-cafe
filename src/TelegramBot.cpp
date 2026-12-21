@@ -1,12 +1,19 @@
 #include "TelegramBot.h"
 
+#ifndef WIFI_CAFE_DEBUG
+#define FB_NO_FILE
+#endif
 #include <FastBot2.h>
 #include <WiFi.h>
+#ifdef WIFI_CAFE_DEBUG
 #include <esp_wifi.h>
+#endif
 #include <string.h>
 
 #include "OrderManager.h"
+#ifdef WIFI_CAFE_DEBUG
 #include "WiFiBeacon.h"
+#endif
 #include "config.h"
 
 namespace {
@@ -459,8 +466,10 @@ bool sendRichBroadcastTable(const fb::ID& chatID, const Order* items, size_t cou
         return true;
     }
 
+#ifdef WIFI_CAFE_DEBUG
     Serial.print("[RichMsg] fallback: ");
     Serial.println(res.getError());
+#endif
     return false;
 }
 
@@ -709,6 +718,7 @@ void handleCallbackQuery(fb::Update& u) {
     }
 }
 
+#ifdef WIFI_CAFE_DEBUG
 void sendDebugReport(const fb::ID& chatID) {
     BeaconDebugStats st = getBeaconDebugStats();
     int8_t txPower = 0;
@@ -754,6 +764,7 @@ void sendDebugReport(const fb::ID& chatID) {
     msg.mode = fb::Message::Mode::HTML;
     bot.sendMessage(msg, false);
 }
+#endif
 
 void handleTextMessage(fb::Update& u) {
     Text chatIdText = u.message().chat().id();
@@ -762,6 +773,7 @@ void handleTextMessage(fb::Update& u) {
     fb::ID chatID = chatIdText;
     uint32_t messageID = u.message().id();
 
+#ifdef WIFI_CAFE_DEBUG
     if (u.message().hasDocument()) {
         Text docName = u.message().document().name();
         if (docName.endsWith(".bin")) {
@@ -774,16 +786,19 @@ void handleTextMessage(fb::Update& u) {
         }
         return;
     }
+#endif
 
     String msgText = u.message().text().toString();
     msgText.trim();
 
     String arg;
+#ifdef WIFI_CAFE_DEBUG
     if (extractCommandArg(msgText, "/debug", arg)) {
         bot.deleteMessage(chatID, messageID, false);
         sendDebugReport(chatID);
         return;
     }
+#endif
 
     if (extractCommandArg(msgText, "/start", arg)) {
         bot.deleteMessage(chatID, messageID, false);
